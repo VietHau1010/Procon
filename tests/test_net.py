@@ -201,6 +201,43 @@ class JsonHttpTest(unittest.TestCase):
         self.assertEqual(response.status, 200)
         self.assertEqual(len(calls), 2)
 
+    def test_keep_alive_reuses_persistent_socket_and_recovers_on_close(self):
+        client_ports = []
+
+        class KeepAliveHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                client_ports.append(self.client_address[1])
+                body = json.dumps({"port": self.client_address[1], "path": self.path}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                if self.path == "/close-after":
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), KeepAliveHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        http = JsonHttp(f"http://127.0.0.1:{srv.server_port}", timeout=1.0)
+        self.addCleanup(http.close)
+
+        r1 = http.call("GET", "/first")
+        r2 = http.call("GET", "/close-after")
+        r3 = http.call("GET", "/third")
+        self.assertEqual(r1.status, 200)
+        self.assertEqual(r2.status, 200)
+        self.assertEqual(r3.status, 200)
+        self.assertEqual(len(client_ports), 3)
+        self.assertEqual(client_ports[0], client_ports[1], "Keep-Alive must reuse client TCP socket")
+        self.assertNotEqual(client_ports[1], client_ports[2], "Must open a fresh socket after Connection: close")
+
 
 if __name__ == "__main__":
     unittest.main()

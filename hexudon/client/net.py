@@ -8,14 +8,14 @@ Chỉ dùng thư viện chuẩn. Hai bài học đo được trên server thi th
 """
 
 import base64
+import http.client
 import json
 import os
+import socket
 import ssl
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Optional, Sequence
 
@@ -101,7 +101,7 @@ def _parse_body(raw: bytes):
 
 
 class JsonHttp:
-    """Gọi JSON qua HTTP(S) với chặn cứng theo đồng hồ treo tường."""
+    """Gọi JSON qua HTTP(S) với Keep-Alive và chặn cứng theo đồng hồ treo tường."""
 
     def __init__(self, base_url: str, timeout: float = 2.0,
                  log: Optional[Callable[[str], None]] = None,
@@ -113,12 +113,62 @@ class JsonHttp:
         self.raw_log = log or (lambda msg: None)
         self.replay = replay or (lambda entry: None)
         self.secrets = secrets or (lambda: ())
-        # urllib calls cannot be cancelled when the caller's wall-clock join
-        # expires. Keep at most one abandoned worker per JsonHttp instance.
+        # Thread lock ensures at most one HTTP worker is in flight at any time,
+        # while _conn_lock protects swapping/aborting persistent sockets.
         self._attempt_lock = threading.Lock()
+        self._conn_lock = threading.Lock()
+        self._idle_conn: Optional[http.client.HTTPConnection] = None
+        self._active_conn: Optional[http.client.HTTPConnection] = None
+        self._parsed = urllib.parse.urlsplit(self.base)
         if ssl_context is None and self.base.startswith("https://"):
             ssl_context = make_ssl_context(self.log)
         self.ssl_context = ssl_context
+
+    def _close_conn_obj(self, conn: Optional[http.client.HTTPConnection],
+                        shutdown_socket: bool = False) -> None:
+        if conn is None:
+            return
+        if shutdown_socket:
+            sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except Exception:
+                    pass
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    def _close_conn(self, shutdown_active: bool = False) -> bool:
+        """Đóng mọi kết nối idle/đang mở; trả True nếu có socket đang chạy bị ngắt."""
+        with self._conn_lock:
+            idle = self._idle_conn
+            self._idle_conn = None
+            active = self._active_conn
+            self._active_conn = None
+        self._close_conn_obj(idle, shutdown_socket=False)
+        if active is not None:
+            self._close_conn_obj(active, shutdown_socket=shutdown_active)
+            return True
+        return False
+
+    def close(self) -> None:
+        """Đóng kết nối Keep-Alive đang giữ."""
+        self._close_conn(shutdown_active=True)
+
+    def _open_conn(self, timeout: float) -> http.client.HTTPConnection:
+        host = self._parsed.hostname or ""
+        port = self._parsed.port
+        if self._parsed.scheme == "https":
+            return http.client.HTTPSConnection(
+                host, port=port, timeout=timeout, context=self.ssl_context
+            )
+        return http.client.HTTPConnection(host, port=port, timeout=timeout)
 
     def scrub(self, text: str) -> str:
         """Thay mọi token trong chuỗi bằng <token> trước khi ghi ra ngoài."""
@@ -147,12 +197,6 @@ class JsonHttp:
         if budget <= 0:
             self.log(f"bỏ qua {method} {path}: đã quá hạn của ngày")
             return Response(0)
-        # A TLS handshake can fail transiently.  A single five-second urllib
-        # attempt used to consume the whole request budget, after which the
-        # transport had no useful time left to retry.  Split HTTPS calls into
-        # short attempts while keeping one hard wall-clock budget.  Repeating
-        # POST is safe here because the game endpoints replace the plan for the
-        # same (game, day); the existing transport also retries status 0.
         started = time.monotonic()
         attempts = 0
         last_error = None
@@ -171,12 +215,7 @@ class JsonHttp:
                 break
             attempt_budget = remaining
             if self.base.startswith("https://"):
-                # Normal in-game calls must stay short, but post-match
-                # /result and /replay explicitly receive a larger budget.
-                # Capping those calls at 2s made the nominal 30s retry budget
-                # effectively only 6s, losing the server replay needed for
-                # web-vs-simulator diagnosis.
-                cap = 10.0 if budget > 5.0 else 2.0
+                cap = 10.0 if budget > 5.0 else 4.5
                 attempt_budget = min(attempt_budget, cap)
             done: List[Response] = []
 
@@ -205,6 +244,9 @@ class JsonHttp:
                 last_error = response.error or "network error"
             else:
                 last_error = f"wall-clock timeout {attempt_budget:.1f}s"
+                # Đóng socket thật đang treo để luồng worker thoát nhanh và nhả _attempt_lock.
+                if self._close_conn(shutdown_active=True):
+                    worker.join(min(0.02, max(0.0, budget - (time.monotonic() - started))))
             if attempts >= 3 or time.monotonic() - started >= budget - 0.05:
                 break
             # Give the server/TLS stack a short chance to release the failed
@@ -216,32 +258,83 @@ class JsonHttp:
         return Response(0, error=last_error)
 
     def _blocking(self, method, path, params, body, headers, timeout) -> Response:
-        url = self.base + path
+        if self._parsed.scheme not in ("http", "https") or not self._parsed.hostname:
+            self.log(f"URL không hợp lệ cho {method} {path}: {self.base!r}")
+            return Response(0, error="invalid URL")
+        req_path = self._parsed.path.rstrip("/") + path
+        if not req_path.startswith("/"):
+            req_path = "/" + req_path
         if params:
-            url += "?" + urllib.parse.urlencode(params)
-        data = json.dumps(body).encode() if body is not None else None
-        all_headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+            req_path += "?" + urllib.parse.urlencode(params)
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        all_headers = {
+            "User-Agent": USER_AGENT,
+            "Accept": "application/json",
+            "Connection": "keep-alive",
+        }
         if data is not None:
             all_headers["Content-Type"] = "application/json"
         all_headers.update(headers or {})
         entry = {"t": time.time(), "method": method, "path": path}
         if params:
             entry["params"] = dict(params)
-        try:
-            req = urllib.request.Request(url, data=data, method=method, headers=all_headers)
-        except Exception as exc:
-            # ví dụ --url thiếu scheme: phải báo lỗi chứ không được ném ra ngoài
-            self.log(f"URL không hợp lệ cho {method} {path}: {exc!r}")
-            return Response(0, error="invalid URL")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout, context=self.ssl_context) as resp:
-                status, raw, hdrs = resp.status, resp.read(), dict(resp.headers.items())
-        except urllib.error.HTTPError as exc:
-            status, raw = exc.code, exc.read()
-            hdrs = dict(exc.headers.items()) if exc.headers is not None else {}
-        except Exception as exc:
-            error = self.scrub(repr(exc))
-            return Response(0, error=error)
-        payload = _parse_body(raw)
-        self.replay({**entry, "status": status, "response": payload})
-        return Response(status, payload, hdrs)
+        deadline_t = time.monotonic() + max(0.05, timeout)
+
+        for attempt in range(2):
+            reused = False
+            with self._conn_lock:
+                conn = self._idle_conn
+                self._idle_conn = None
+            attempt_t = max(0.05, deadline_t - time.monotonic())
+            if conn is not None:
+                reused = True
+                conn.timeout = attempt_t
+                sock = getattr(conn, "sock", None)
+                if sock is not None:
+                    try:
+                        sock.settimeout(attempt_t)
+                    except OSError:
+                        self._close_conn_obj(conn)
+                        conn = self._open_conn(attempt_t)
+                        reused = False
+            else:
+                conn = self._open_conn(attempt_t)
+
+            with self._conn_lock:
+                self._active_conn = conn
+            try:
+                conn.request(method, req_path, body=data, headers=all_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                raw = resp.read()
+                hdrs = dict(resp.headers.items())
+                keep = not getattr(resp, "will_close", True)
+                if all_headers.get("Connection", "").lower() == "close":
+                    keep = False
+            except Exception as exc:
+                with self._conn_lock:
+                    was_active = self._active_conn is conn
+                    if was_active:
+                        self._active_conn = None
+                self._close_conn_obj(conn)
+                if (reused and attempt == 0 and was_active
+                        and not isinstance(exc, (TimeoutError, socket.timeout))
+                        and deadline_t - time.monotonic() > 0.1):
+                    # Kết nối keep-alive cũ có thể đã bị server đóng; mở lại một kết nối mới ngay.
+                    continue
+                error = self.scrub(repr(exc))
+                return Response(0, error=error)
+
+            with self._conn_lock:
+                was_active = self._active_conn is conn
+                if was_active:
+                    self._active_conn = None
+                if keep and was_active and self._idle_conn is None:
+                    self._idle_conn = conn
+                    conn = None
+            if conn is not None:
+                self._close_conn_obj(conn)
+            payload = _parse_body(raw)
+            self.replay({**entry, "status": status, "response": payload})
+            return Response(status, payload, hdrs)
+        return Response(0, error="network error")

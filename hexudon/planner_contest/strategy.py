@@ -14,8 +14,9 @@ from ..planner.strategy import (
     MatchStrategist as BaseMatchStrategist,
 )
 from ..planner.solution import Weights
-from ..traffic import TrafficForecast
+from ..traffic import TrafficForecast, counts_from_positions
 from .decoder import Decoded
+from .detours import polish_same_state
 from .engine import make_context, plan_day
 from .objective import default_contest_weights, lexicographic_gain
 from .roles import choose_roles_for_match, select_roles as select_contest_roles
@@ -42,7 +43,9 @@ class MatchStrategist(BaseMatchStrategist):
         enable_dense: bool = True,
         fast_roles: bool = False,
         enable_lookahead: bool = False,
-        enable_tanker_search: bool = False,
+        enable_tanker_search: bool = True,
+        enable_segment_v1: bool = False,
+        enable_early_stop: bool = True,
     ):
         contest_w = weights or default_contest_weights()
         super().__init__(
@@ -57,10 +60,13 @@ class MatchStrategist(BaseMatchStrategist):
             search_iterations=search_iterations,
             role_iterations=role_iterations,
         )
+        self.enable_segment_v1 = enable_segment_v1
         self.enable_dense = enable_dense
         self.fast_roles = fast_roles
         self.enable_lookahead = enable_lookahead
         self.enable_tanker_search = enable_tanker_search
+        self.enable_early_stop = enable_early_stop
+        self._prev_others: Optional[List[List[int]]] = None
 
     def select_roles(
         self, budget_seconds: Optional[float] = None, cap_by_start: bool = True
@@ -117,6 +123,46 @@ class MatchStrategist(BaseMatchStrategist):
             self.emit("roles_chosen", {"kinds": list(kinds)})
         return kinds
 
+    def _forecast_for_today(self, state: DayState, status: Dict[int, int], steps: int) -> Dict[int, int]:
+        """Dự báo trạng thái đường ngày mai có tính đến vị trí và mức hoạt động của đối thủ."""
+        cfg = self.config
+        others = state.others or []
+        active_positions: List[int] = []
+        active_teams = 0
+        for idx, team in enumerate(others):
+            pos_list = [a.pos for a in team]
+            prev = self._prev_others[idx] if self._prev_others and idx < len(self._prev_others) else None
+            moved_from_start = any(p != s for p, s in zip(pos_list, cfg.agent_starts))
+            moved_from_prev = prev is not None and pos_list != prev
+            if state.day == 0 or moved_from_start or moved_from_prev:
+                active_teams += 1
+                active_positions.extend(pos_list)
+
+        forecast = self.forecast
+        if state.day >= 1 and others and cfg.players > 1:
+            active_ratio = min(1.0, (1 + active_teams) / max(1, cfg.players))
+            forecast = TrafficForecast(
+                cfg,
+                n_patrols=max(1, sum(1 for k in self.kinds if k == rules.PATROL)),
+                expected_passes=self.forecast.expected_passes * active_ratio,
+                pop=self.forecast.pop,
+            )
+
+        opponents_parked = counts_from_positions(active_positions, cfg.road_cells)
+        return forecast.predict(
+            status,
+            self.status_yesterday,
+            opponents_parked=opponents_parked,
+            steps_today=steps,
+            own_stay_yesterday=self.own_stay_yesterday,
+            floor_today=state.day == 1,
+        )
+
+    def record(self, state: DayState, decoded: Decoded, status: Dict[int, int]) -> None:
+        if state.others:
+            self._prev_others = [[a.pos for a in team] for team in state.others]
+        super().record(state, decoded, status)
+
     def plan_day(
         self,
         state: DayState,
@@ -136,12 +182,8 @@ class MatchStrategist(BaseMatchStrategist):
             self.kinds = list(server_kinds)
 
         status = dict(state.road_status)
-        forecast_status = self.forecast.predict(
-            status,
-            self.status_yesterday,
-            own_stay_yesterday=self.own_stay_yesterday,
-            floor_today=state.day == 1,
-        )
+        steps = int(steps_override) if steps_override else cfg.steps_of_day(state.day)
+        forecast_status = self._forecast_for_today(state, status, steps)
         ctx = make_context(
             cfg,
             state.day,
@@ -176,16 +218,24 @@ class MatchStrategist(BaseMatchStrategist):
                 return
             gain = lexicographic_gain(ctx, decoded.result)
             last = sent["decoded"]
-            if last is not None and gain < sent["gain"]:
-                # Never overwrite a real L/D/Q improvement with a higher
-                # heuristic score. Q is a contest tier too, not just L/D.
-                return
-            if last is not None and not (
-                gain > sent["gain"]
-                or decoded.score >= last.score + RESUBMIT_MIN_GAIN * ctx.weights.B
-                or (final and lookahead_selected["value"] and decoded.plan != last.plan)
-            ):
-                return
+            if last is not None:
+                if gain < sent["gain"]:
+                    # Never overwrite a real L/D/Q improvement with a higher
+                    # heuristic score. Q is a contest tier too, not just L/D.
+                    return
+                if gain == sent["gain"]:
+                    if ctx.days_left <= 0:
+                        return
+                    if not (
+                        (final and lookahead_selected["value"] and decoded.plan != last.plan)
+                        or decoded.score >= last.score + 1.0 * ctx.weights.B
+                    ):
+                        return
+                elif not final and sent["count"] >= 1:
+                    # Save intermediate submit slot during the initial 0.4s burst
+                    # unless L or D strictly increased.
+                    if gain[:2] == sent["gain"][:2] and (time.monotonic() - started) < 0.4:
+                        return
             sent["count"] += 1
             if submit(decoded.plan):
                 sent["decoded"] = decoded
@@ -205,6 +255,7 @@ class MatchStrategist(BaseMatchStrategist):
             if self.emit is not None:
                 self.emit("lookahead", dict(day=state.day, **report))
 
+        use_early_stop = self.enable_early_stop and self.search_iterations is None and deadline is not None
         best = plan_day(
             ctx,
             deadline=deadline,
@@ -215,9 +266,21 @@ class MatchStrategist(BaseMatchStrategist):
             enable_dense=self.enable_dense,
             enable_lookahead=self.enable_lookahead,
             on_lookahead=on_lookahead if self.enable_lookahead else None,
+            early_stop=use_early_stop,
             **hooks,
         )
         applied = best if submit is None or sent["decoded"] is None else sent["decoded"]
+        # Only polish after the baseline decision. A refused extra submission
+        # leaves the previously accepted plan and match memory intact.
+        can_resubmit = sent["decoded"] is not None and sent["count"] < MAX_SUBMITS_PER_DAY
+        if self.enable_segment_v1 and (submit is None or can_resubmit):
+            improved = polish_same_state(ctx, applied, deadline)
+            if improved is not applied:
+                if submit is None:
+                    applied = improved
+                elif deadline is None or time.monotonic() < deadline:
+                    offer(improved, final=True)
+                    applied = sent["decoded"]
         if record:
             self.record(state, applied, status)
         return applied

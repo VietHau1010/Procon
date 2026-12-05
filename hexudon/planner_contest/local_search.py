@@ -6,7 +6,7 @@ import time
 from ..planner.solution import Meet
 from .construct import greedy_fill
 from .decoder import decode
-from .objective import coverage_key, end_value, lexicographic_gain
+from .objective import coverage_key, end_value, is_safe_q_upgrade, lexicographic_gain
 
 
 def reorder(solution, slot, order):
@@ -84,7 +84,8 @@ def shorten_route(ctx, solution, slot, deadline=None, max_moves=12):
     return current
 
 
-def shortcut_and_fill(ctx, solution, decoded, deadline=None, max_passes=2):
+def shortcut_and_fill(ctx, solution, decoded, deadline=None, max_passes=2,
+                      max_inserts=8, allow_safe_drop=False):
     """Return the unchanged incumbent unless real L/D/Q increase safely.
 
     Keep the original end-value floor across the entire pass. Any early tanker
@@ -108,11 +109,18 @@ def shortcut_and_fill(ctx, solution, decoded, deadline=None, max_passes=2):
                 return best_sol, best
             # Insertion is bounded; decode can reject speculative fuel assumed
             # by greedy construction or lost tanker meets after reordering.
-            filled = greedy_fill(ctx, trial, max_inserts=8)
+            filled = greedy_fill(ctx, trial, max_inserts=max_inserts)
             candidate = decode(ctx, filled)
+            term_ok = (
+                ctx.days_left <= 0
+                or (is_safe_q_upgrade(ctx, best, candidate)
+                    and end_value(ctx, candidate.result) >= terminal_floor - 0.25 * ctx.weights.B
+                    if allow_safe_drop
+                    else end_value(ctx, candidate.result) >= terminal_floor)
+            )
             if (candidate.result.ok
                     and lexicographic_gain(ctx, candidate.result) > lexicographic_gain(ctx, best.result)
-                    and (ctx.days_left <= 0 or end_value(ctx, candidate.result) >= terminal_floor)):
+                    and term_ok):
                 best_sol, best = filled, candidate
                 changed = True
         if not changed:

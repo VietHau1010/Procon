@@ -9,7 +9,9 @@
 import random
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
+from .bounds import reachable_brand_targets
 from .decoder import decode
+from .objective import coverage_key
 from ..planner.solution import DayContext, DaySolution, Meet
 
 INF = float("inf")
@@ -67,7 +69,21 @@ class InsertionState:
         self.covered = {}
         for slot in range(ctx.n_patrols):
             fuel0 = ctx.fuel_of_patrol(slot)
-            self.allowance.append(fuel0 + (ctx.config.fuel_limits if has_car else 0))
+            if has_car:
+                max_extra_tanks = (
+                    1
+                    if ctx.steps <= ctx.config.fuel_limits
+                    else max(1, (ctx.steps + max(1, ctx.config.fuel_limits) - 1) // max(1, ctx.config.fuel_limits))
+                )
+                if self.sol.meets:
+                    slot_meets = sum(1 for m in self.sol.meets if m.patrol == slot)
+                    tanks = min(max_extra_tanks, slot_meets + 1)
+                else:
+                    tanks = max_extra_tanks
+                refill_cap = ctx.config.fuel_limits * tanks
+            else:
+                refill_cap = 0
+            self.allowance.append(fuel0 + refill_cap)
             steps = 0.0
             fuel = 0.0
             cur = ctx.start_of_patrol(slot)
@@ -289,44 +305,132 @@ def trim_excess_stock(ctx: DayContext, sol: DaySolution) -> DaySolution:
     return current
 
 
-def add_fuel_meets(ctx: DayContext, sol: DaySolution) -> DaySolution:
-    """Thêm điểm hẹn tiếp nhiên liệu cho xe tuần tra bị cắt vì thiếu xăng."""
+def add_fuel_meets(
+    ctx: DayContext, sol: DaySolution, max_rounds: int = 3, deadline: Optional[float] = None
+) -> DaySolution:
+    """Thêm điểm hẹn tiếp nhiên liệu (hỗ trợ nhiều chặng tiếp xăng) cho xe bị thiếu nhiên liệu."""
     if ctx.n_cars == 0:
         return sol
-    from .decoder import walk_patrol
+    import time as _time
+    from .decoder import decode_with_tanker_schedules, walk_patrol
 
     current = sol.copy()
-    base = decode(ctx, current).score
-    for slot in range(ctx.n_patrols):
-        if not current.tours[slot]:
-            continue
-        meet_map: Dict[int, int] = {}
-        for m in current.meets:
-            if m.patrol == slot:
-                meet_map[m.stop_idx] = m.car
-        walk = walk_patrol(ctx, current, slot, meet_map, current.waits)
-        if not walk.truncated and walk.end_fuel > ctx.config.fuel_limits // 4:
-            continue
-        stops = sorted(i for i in walk.arrivals if i >= 0)
-        anchors = [stops[-1]] if stops else [-1]
-        if len(stops) >= 2:
-            anchors.insert(0, stops[len(stops) // 2])
-        anchors.append(-1)
-        for stop_idx in anchors:
-            if stop_idx in meet_map:
+    best_dec = decode_with_tanker_schedules(ctx, current)
+
+    def _meet_rank(dec_obj):
+        return (
+            coverage_key(ctx, dec_obj)[:3],
+            -dec_obj.truncated,
+            -dec_obj.dropped_meets,
+            dec_obj.score,
+        )
+
+    best_rank = _meet_rank(best_dec)
+    orig_tos = getattr(ctx, "tanker_order_search", False)
+    low_fuel_thresh = max(16, ctx.config.fuel_limits // 3)
+
+    for _ in range(max(1, max_rounds)):
+        if deadline is not None and _time.monotonic() >= deadline:
+            break
+        changed = False
+        # Order patrols so most truncated / fuel-starved slots receive fuel meets first.
+        slot_walks = []
+        for slot in range(ctx.n_patrols):
+            if not current.tours[slot]:
                 continue
-            cell = walk.stop_cell.get(stop_idx, ctx.start_of_patrol(slot))
-            car = min(
-                range(ctx.n_cars),
-                key=lambda c: ctx.dist_step.cost(ctx.start_of_car(c), cell),
+            meet_map = {m.stop_idx: m.car for m in current.meets if m.patrol == slot}
+            if len(meet_map) >= 4:
+                continue
+            walk = walk_patrol(ctx, current, slot, meet_map, current.waits)
+            low_start = (
+                ctx.fuel_of_patrol(slot) < ctx.config.fuel_limits
+                and ctx.fuel_of_patrol(slot) <= max(20, ctx.config.fuel_limits // 4)
             )
-            trial = current.copy()
-            trial.meets.append(Meet(patrol=slot, stop_idx=stop_idx, car=car))
-            score = decode(ctx, trial).score
-            if score > base:
-                current = trial
-                base = score
-                break
+            if not walk.truncated and walk.end_fuel > low_fuel_thresh and not low_start:
+                continue
+            slot_walks.append((not walk.truncated, walk.end_fuel, slot, meet_map, walk, low_start))
+
+        slot_walks.sort()
+        for _, _, slot, meet_map, walk, low_start in slot_walks:
+            stops = sorted(i for i in walk.arrivals if i >= 0)
+            last_meet = max(meet_map.keys(), default=-1)
+            post_stops = [i for i in stops if i > last_meet]
+            anchors: List[int] = []
+            if low_start or not stops:
+                anchors.append(-1)
+            if post_stops:
+                m_len = len(post_stops)
+                for q_idx in (
+                    post_stops[-1],
+                    post_stops[max(0, m_len - 2)],
+                    post_stops[max(0, m_len - 3)],
+                    post_stops[(2 * m_len) // 3],
+                    post_stops[m_len // 2],
+                    post_stops[m_len // 3],
+                ):
+                    if q_idx not in anchors:
+                        anchors.append(q_idx)
+            elif stops:
+                m_len = len(stops)
+                for q_idx in (stops[m_len // 2], stops[m_len // 3], stops[-1]):
+                    if q_idx not in anchors:
+                        anchors.append(q_idx)
+            if -1 not in anchors:
+                anchors.append(-1)
+
+            best_slot_trial = None
+            best_slot_dec = best_dec
+            best_slot_rank = best_rank
+            allowed_drops = best_dec.dropped_meets if best_dec.dropped_meets >= 1 else 1
+            try:
+                ctx.tanker_order_search = False
+                for stop_idx in anchors:
+                    if deadline is not None and _time.monotonic() >= deadline:
+                        break
+                    if stop_idx in meet_map:
+                        continue
+                    cell = (
+                        ctx.start_of_patrol(slot)
+                        if stop_idx < 0
+                        else walk.stop_cell.get(stop_idx, ctx.start_of_patrol(slot))
+                    )
+                    car = min(
+                        range(ctx.n_cars),
+                        key=lambda c: ctx.dist_step.cost(ctx.start_of_car(c), cell),
+                    )
+                    travel = ctx.dist_step.cost(ctx.start_of_car(car), cell)
+                    trial = current.copy()
+                    trial.meets.append(Meet(patrol=slot, stop_idx=stop_idx, car=car))
+                    # Only enforce an explicit departure wait when meeting at the starting cell;
+                    # for mid-tour meets, route_cars computes dynamic arrival-based patrol waits.
+                    if stop_idx < 0 and travel != INF:
+                        need_wait = int(travel) + 1
+                        if 1 <= need_wait < ctx.steps:
+                            trial.waits[(slot, -1)] = max(trial.waits.get((slot, -1), 0), need_wait)
+                    dec = decode(ctx, trial)
+                    if orig_tos and (dec.dropped_meets > 0 or dec.truncated > 0):
+                        ctx.tanker_order_search = True
+                        dec = decode_with_tanker_schedules(ctx, trial)
+                        ctx.tanker_order_search = False
+                    rank = _meet_rank(dec)
+                    if (
+                        rank > best_slot_rank
+                        and dec.dropped_meets <= allowed_drops
+                        and (rank[0] > best_slot_rank[0] or dec.dropped_meets <= best_slot_dec.dropped_meets)
+                    ):
+                        best_slot_trial = trial
+                        best_slot_dec = dec
+                        best_slot_rank = rank
+            finally:
+                ctx.tanker_order_search = orig_tos
+
+            if best_slot_trial is not None:
+                current = best_slot_trial
+                best_dec = best_slot_dec
+                best_rank = best_slot_rank
+                changed = True
+        if not changed:
+            break
     return current
 
 
@@ -454,11 +558,14 @@ def construct_master(ctx: DayContext, rng: Optional[random.Random] = None) -> Da
                 best_t = cur_t
         tours.append(best_t)
 
-    # Bảo đảm phủ 100% nhãn hàng (Brand Coverage)
-    covered_brands = {ctx.spot_brand[s] for t in tours for s in t}
-    missing_brands = set(ctx.config.brands) - covered_brands
+    # Bảo đảm phủ 100% nhãn hàng (Brand Coverage), ưu tiên loại mới L và chuỗi hiếm
+    covered_brands = {ctx.spot_brand[s] for t in tours for s in t if ctx.stocks[s] > 0}
+    missing_brands = sorted(
+        set(ctx.config.brands) - covered_brands,
+        key=lambda b: (b in ctx.visited_brands, len(ctx.config.spots_by_brand.get(b, ())), b),
+    )
     for b in missing_brands:
-        b_spots = ctx.config.spots_by_brand.get(b, ())
+        b_spots = [sp for sp in ctx.config.spots_by_brand.get(b, ()) if ctx.stocks[sp] > 0]
         if not b_spots:
             continue
         best_cand = None
@@ -470,11 +577,17 @@ def construct_master(ctx: DayContext, rng: Optional[random.Random] = None) -> Da
                 for pos in range(len(tours[slot]) + 1):
                     prev_c = cells[pos]
                     nxt_c = cells[pos + 1] if pos + 1 < len(cells) else None
-                    detour = table.cost(prev_c, sp_c) + (
-                        table.cost(sp_c, nxt_c) - table.cost(prev_c, nxt_c)
-                        if nxt_c is not None
-                        else 0
-                    )
+                    d1 = table.cost(prev_c, sp_c)
+                    if d1 == INF:
+                        continue
+                    if nxt_c is not None:
+                        d2 = table.cost(sp_c, nxt_c)
+                        d0 = table.cost(prev_c, nxt_c)
+                        if d2 == INF or d0 == INF:
+                            continue
+                        detour = d1 + d2 - d0
+                    else:
+                        detour = d1
                     if detour < best_detour:
                         best_detour = detour
                         best_cand = (slot, pos, sp)
@@ -484,8 +597,16 @@ def construct_master(ctx: DayContext, rng: Optional[random.Random] = None) -> Da
             covered_brands.add(b)
 
     meets: List[Meet] = []
+    waits: Dict[Tuple[int, int], int] = {}
     if ctx.n_cars > 0:
         for slot in range(ctx.n_patrols):
+            if (ctx.fuel_of_patrol(slot) < ctx.config.fuel_limits
+                    and ctx.fuel_of_patrol(slot) <= max(20, ctx.config.fuel_limits // 4)):
+                travel = table.cost(car_start, ctx.start_of_patrol(slot))
+                if travel != INF and int(travel) + 1 < ctx.steps:
+                    meets.append(Meet(patrol=slot, stop_idx=-1, car=0))
+                    waits[(slot, -1)] = max(1, int(travel) + 1)
+                    continue
             if best_hub in tours[slot]:
                 idx = tours[slot].index(best_hub)
                 meets.append(Meet(patrol=slot, stop_idx=idx, car=0))
@@ -493,7 +614,8 @@ def construct_master(ctx: DayContext, rng: Optional[random.Random] = None) -> Da
                 idx = len(tours[slot]) // 2
                 meets.append(Meet(patrol=slot, stop_idx=idx, car=0))
 
-    sol = trim_excess_stock(ctx, DaySolution(tours=tours, meets=meets, waits={}))
+    sol = trim_excess_stock(ctx, DaySolution(tours=tours, meets=meets, waits=waits))
+    sol = add_fuel_meets(ctx, sol)
     dec = decode(ctx, sol)
     if not dec.result.ok:
         return construct_standard(ctx, rng)
@@ -532,11 +654,23 @@ def construct(
     max_inserts: int = 400,
     coverage_first: bool = True,
 ) -> DaySolution:
-    """Khởi tạo nghiệm: ưu tiên Master Cycle nếu đủ kho udon, tự động chuyển về standard nếu map khan hiếm."""
+    """Khởi tạo nghiệm: đối chiếu Master Cycle và Standard theo trần L/D/Q thực tế."""
     avg_stock = sum(ctx.stocks) / max(1, len(ctx.stocks))
     if avg_stock >= ctx.n_patrols:
         try:
-            return construct_master(ctx, rng)
+            sol_m = construct_master(ctx, rng)
+            dec_m = decode(ctx, sol_m)
+            reachable_new, reachable_daily, _ = reachable_brand_targets(ctx)
+            if (
+                not dec_m.result.ok
+                or not reachable_new.issubset(dec_m.result.brands)
+                or not reachable_daily.issubset(dec_m.result.brands)
+            ):
+                sol_s = construct_standard(ctx, rng, max_inserts=max_inserts, coverage_first=True)
+                dec_s = decode(ctx, sol_s)
+                if coverage_key(ctx, dec_s) > coverage_key(ctx, dec_m):
+                    return sol_s
+            return sol_m
         except Exception:
             pass
     return construct_standard(ctx, rng, max_inserts=max_inserts, coverage_first=coverage_first)
@@ -545,11 +679,22 @@ def construct(
 def greedy_fill(ctx: DayContext, sol: DaySolution, max_inserts: int = 100) -> DaySolution:
     """Chèn vét cạn các spot chưa ghé sau khi đã có điểm hẹn tiếp xăng (Greedy Insertion)."""
     state = InsertionState(ctx, sol)
+    added = False
     for _ in range(max_inserts):
         best = state.best_insertion()
         if best is None:
             break
         state.apply(*best)
+        added = True
+    if added and ctx.n_cars > 0:
+        over = any(
+            state.tour_fuel[slot]
+            > ctx.fuel_of_patrol(slot)
+            + sum(1 for m in state.sol.meets if m.patrol == slot) * ctx.config.fuel_limits
+            for slot in range(ctx.n_patrols)
+        )
+        if over:
+            return add_fuel_meets(ctx, state.sol, max_rounds=2)
     return state.sol
 
 

@@ -58,3 +58,26 @@ def decode(ctx: DayContext, sol: DaySolution) -> Decoded:
                 and coverage_key(ctx, candidate)[:3] > coverage_key(ctx, best)[:3]):
             best = candidate
     return best
+
+
+def decode_with_tanker_schedules(ctx: DayContext, sol: DaySolution) -> Decoded:
+    """Try alternative single-tanker meeting schedules even when dropped_meets == 0 but patrols wait/truncate."""
+    best = decode(ctx, sol)
+    if (
+        not getattr(ctx, "tanker_order_search", False)
+        or ctx.n_cars != 1
+        or (best.dropped_meets == 0 and best.truncated == 0)
+        or not sol.meets
+    ):
+        return best
+    from .tanker import scheduler
+    baseline_brands = best.result.brands
+    for mode in ("deadline", "beam"):
+        candidate = _decode(ctx, sol, car_scheduler=scheduler(mode))
+        if (
+            candidate.result.ok
+            and baseline_brands.issubset(candidate.result.brands)
+            and coverage_key(ctx, candidate)[:3] > coverage_key(ctx, best)[:3]
+        ):
+            best = candidate
+    return best
