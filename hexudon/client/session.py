@@ -107,6 +107,13 @@ class MatchSession:
             net_margin=self.net_margin, role_seconds=self.role_seconds,
             seed=self.seed, log=self.log, emit=self.emit,
         )
+        if hasattr(self.strategist, "enable_segment_v1"):
+            self.strategist.enable_segment_v1 = os.environ.get("HEXUDON_SEGMENT_V1") == "1"
+        if (self.config.n_days > 1
+                and self.search_seconds is None
+                and max(self.config.day_seconds or [0]) >= 18.0
+                and hasattr(self.strategist, "enable_lookahead")):
+            self.strategist.enable_lookahead = True
         self.planner_context = {
             "strategy_class": f"{StratCls.__module__}.{StratCls.__qualname__}",
             "weights": asdict(self.strategist.weights),
@@ -118,6 +125,7 @@ class MatchSession:
             "fast_roles": getattr(self.strategist, "fast_roles", None),
             "enable_lookahead": getattr(self.strategist, "enable_lookahead", None),
             "enable_tanker_search": getattr(self.strategist, "enable_tanker_search", None),
+            "enable_segment_v1": getattr(self.strategist, "enable_segment_v1", None),
         }
         self.replay({"planner_context": self.planner_context})
         self.log(f"planner: {self.planner_context['strategy_class']}; "
@@ -237,11 +245,15 @@ class MatchSession:
                                     "others": [agents_payload(team) for team in state.others]})
 
         def submit(plan: List[List[int]]) -> bool:
+            call_deadline = hard_deadline
             if hard_deadline is not None and time.monotonic() >= hard_deadline:
-                # gửi muộn có thể rơi vào ngày sau và ghi đè bài tốt của ngày đó
-                self.log(f"{self.day_label(state.day)}: quá hạn, không gửi nữa")
-                return False
-            ack = self.transport.send_actions(state.day, plan, deadline=hard_deadline)
+                if sent["ok"] or sent["count"] > 0:
+                    # gửi muộn có thể rơi vào ngày sau và ghi đè bài tốt của ngày đó
+                    self.log(f"{self.day_label(state.day)}: quá hạn, không gửi nữa")
+                    return False
+                call_deadline = time.monotonic() + 1.5
+                self.log(f"{self.day_label(state.day)}: sát/quá hạn nhưng chưa gửi bài đầu, gửi khẩn cấp")
+            ack = self.transport.send_actions(state.day, plan, deadline=call_deadline)
             sent["count"] += 1
             sent["ok"] = sent["ok"] or ack.ok
             if ack.ok:

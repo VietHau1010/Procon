@@ -1,6 +1,36 @@
 """Optimistic daily bounds, not a claim that a joint route is feasible."""
 
+from typing import Set, Tuple
+
 from ..planner.solution import DayContext
+
+
+def reachable_brand_targets(ctx: DayContext) -> Tuple[Set[int], Set[int], int]:
+    """Return (reachable_new_brands, reachable_daily_brands, q_upper).
+
+    Uses individual shortest travel times (plus single-tank fuel bound when no
+    tanker exists) so early-stopping and rescue stages know the true ceiling.
+    """
+    daily: Set[int] = set()
+    q_upper = 0
+    has_car = ctx.n_cars > 0
+    for si, cell in enumerate(ctx.spot_cells):
+        stock = max(0, int(ctx.stocks[si]))
+        if stock <= 0:
+            continue
+        count = 0
+        for p in range(ctx.n_patrols):
+            start = ctx.start_of_patrol(p)
+            if ctx.dist_step.cost(start, cell) > ctx.steps:
+                continue
+            if not has_car and ctx.book.min_fuel(start, cell) > ctx.fuel_of_patrol(p):
+                continue
+            count += 1
+        capped = min(stock, count)
+        if capped > 0:
+            daily.add(ctx.spot_brand[si])
+            q_upper += capped
+    return daily - ctx.visited_brands, daily, q_upper
 
 
 def day_bounds(ctx: DayContext) -> dict:

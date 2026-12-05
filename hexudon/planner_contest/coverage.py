@@ -4,7 +4,9 @@ import time
 
 from ..planner.solution import Meet
 from .decoder import decode
-from .objective import coverage_key, end_value
+from .objective import (
+    coverage_key, end_value, firewall_accepts, is_safe_q_upgrade, unvisited_unreachable_count,
+)
 
 
 def _insert(solution, slot, index, spot, cut_tail=False):
@@ -83,21 +85,77 @@ def rescue_coverage(ctx, solution, decoded, deadline=None, max_evaluations=128):
                             nxt = ctx.spot_cells[tour[index]]
                             prefix += ctx.dist_step.cost(prev, nxt)
                             prev = nxt
+            def _accepts(cand):
+                return (
+                    coverage_key(ctx, cand)[:2] > coverage_key(ctx, best)[:2]
+                    and coverage_key(ctx, cand) > coverage_key(ctx, improved)
+                    and firewall_accepts(
+                        ctx, best, cand,
+                        min_terminal=min_terminal,
+                        allow_l_terminal_trade=True,
+                        terminal_fn=end_value,
+                    )
+                )
+
             # Limit work per brand so one remote brand cannot exhaust the pass.
             per_brand = min(remaining, 32)
-            for _, slot, index, spot, cut in sorted(proposals)[:per_brand]:
+            scored_props = sorted(proposals)[:per_brand]
+            for _, slot, index, spot, cut in scored_props:
                 if deadline is not None and time.monotonic() >= deadline:
                     break
                 trial = _insert(best_sol, slot, index, spot, cut_tail=cut)
                 candidate = decode(ctx, trial)
                 remaining -= 1
-                if (coverage_key(ctx, candidate)[:2] > coverage_key(ctx, best)[:2]
-                        and coverage_key(ctx, candidate) > coverage_key(ctx, improved)
-                        and (ctx.days_left <= 0
-                             or end_value(ctx, candidate.result) >= min_terminal)):
+                if _accepts(candidate):
                     improved_sol, improved = trial, candidate
                 if not remaining:
                     break
+            # Tanker-assisted rescue if patrol lacked fuel to reach missing brand
+            if improved is best and ctx.n_cars > 0 and remaining > 0:
+                car_pos = ctx.start_of_car(0)
+                for _, slot, index, spot, cut in scored_props[:min(remaining, 8)]:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    trial = _insert(best_sol, slot, index, spot, cut_tail=cut)
+                    meet_idx = max(-1, index - 1)
+                    if not any(m.patrol == slot and m.stop_idx == meet_idx for m in trial.meets):
+                        trial.meets.append(Meet(slot, meet_idx, 0))
+                        meet_cell = (ctx.start_of_patrol(slot) if meet_idx < 0
+                                     else ctx.spot_cells[trial.tours[slot][meet_idx]])
+                        travel = ctx.dist_step.cost(car_pos, meet_cell)
+                        if meet_idx < 0 and travel != float("inf") and int(travel) + 1 < ctx.steps:
+                            trial.waits[(slot, -1)] = max(trial.waits.get((slot, -1), 0), int(travel) + 1)
+                    candidate = decode(ctx, trial)
+                    remaining -= 1
+                    if _accepts(candidate):
+                        improved_sol, improved = trial, candidate
+                    if not remaining:
+                        break
+            # Swap a duplicate-brand stop if tour step budget is full
+            if improved is best and remaining > 0:
+                brand_counts = {}
+                for _, _, si in best.result.collections:
+                    b_id = ctx.spot_brand[si]
+                    brand_counts[b_id] = brand_counts.get(b_id, 0) + 1
+                dup_stops = [
+                    (slot, idx)
+                    for slot, tour in enumerate(best_sol.tours)
+                    for idx, si in enumerate(tour)
+                    if brand_counts.get(ctx.spot_brand[si], 0) >= 2
+                    and not any(m.patrol == slot and m.stop_idx == idx for m in best_sol.meets)
+                ]
+                for slot, idx in dup_stops[:min(remaining, 8)]:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    for spot in spots[:2]:
+                        if not remaining or (deadline is not None and time.monotonic() >= deadline):
+                            break
+                        trial = best_sol.copy()
+                        trial.tours[slot][idx] = spot
+                        candidate = decode(ctx, trial)
+                        remaining -= 1
+                        if _accepts(candidate):
+                            improved_sol, improved = trial, candidate
             if not remaining:
                 break
         if improved is best:
@@ -107,7 +165,8 @@ def rescue_coverage(ctx, solution, decoded, deadline=None, max_evaluations=128):
     return best_sol, best
 
 
-def rescue_servings(ctx, solution, decoded, deadline=None, max_evaluations=96):
+def rescue_servings(ctx, solution, decoded, deadline=None, max_evaluations=96,
+                    allow_safe_drop=False):
     """Increase actual Q while holding actual L/D fixed.
 
     Proposals insert an unvisited spot with an already-covered brand into a
@@ -174,9 +233,18 @@ def rescue_servings(ctx, solution, decoded, deadline=None, max_evaluations=96):
             candidate = decode(ctx, trial)
             remaining -= 1
             key = coverage_key(ctx, candidate)
-            if (key[:2] == target and key[2] > coverage_key(ctx, improved)[2]
-                    and (ctx.days_left <= 0
-                         or end_value(ctx, candidate.result) >= terminal_floor)):
+            if allow_safe_drop:
+                term_ok = (
+                    is_safe_q_upgrade(ctx, best, candidate)
+                    and firewall_accepts(
+                        ctx, best, candidate,
+                        min_terminal=terminal_floor - 0.25 * ctx.weights.B,
+                        terminal_fn=end_value,
+                    )
+                )
+            else:
+                term_ok = firewall_accepts(ctx, best, candidate, min_terminal=terminal_floor, terminal_fn=end_value)
+            if (key[:2] == target and key[2] > coverage_key(ctx, improved)[2] and term_ok):
                 improved_sol, improved = trial, candidate
             if not remaining:
                 break

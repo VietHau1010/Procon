@@ -168,8 +168,8 @@ class WebTransport(Transport):
         resp = self._call("state", self.api.state)
         if resp.status == 200 and isinstance(resp.payload, dict):
             st = GameStatus.from_json(resp.payload, self.team_id)
-            # mốc TRƯỚC khi gọi: hạn tính ra chỉ có thể sớm hơn thật, không bao giờ muộn hơn
-            st.read_at = self._sent_at
+            # dùng trung điểm giữa lúc gửi và lúc nhận để bù RTT mạng
+            st.read_at = 0.5 * (self._sent_at + self.clock())
             return st
         if resp.status == 404:
             raise MatchEnded(f"không có câu {self.ref.game_id} (HTTP 404: {error_detail(resp.payload)})")
@@ -309,6 +309,10 @@ class WebTransport(Transport):
             if st.status == SELECTING and st.selection_deadline_in is not None:
                 # vai trò đã gửi, cửa sổ còn mở: ngủ tới sát giờ mở ngày 0 thay vì hỏi mỗi nhịp
                 nap = min(max(self.poll_seconds, st.selection_deadline_in - 1.0), MAX_NAP)
+            elif (not self.practice and st.status == IN_PROGRESS and st.day <= self.last_day
+                  and st.day_deadline_in is not None and st.day_deadline_in > 2.5):
+                # ngày đã chơi xong, ngủ tới sát giờ sang ngày mới để tránh spam GET /state
+                nap = min(max(self.poll_seconds, st.day_deadline_in - 1.5), MAX_NAP)
             self.sleep(nap)
 
     def _practice_stuck(self, st: GameStatus) -> bool:
